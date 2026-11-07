@@ -93,4 +93,63 @@
   - Vercel Serverless (`@vercel/python`) does not bundle Playwright Chromium binaries, so live web scraping cannot run inside serverless function requests. Furthermore, `.tmp/` was ignored by `.gitignore`.
   - **Fix**: Committed a persistent, seed cache to `data/msrp_cache.json` in git. The application checks `data/msrp_cache.json` first, allowing Vercel serverless deployments to resolve known MSRPs immediately without needing headless browser binaries.
 
+---
+
+## 9. Vercel Serverless Read-Only Filesystem & Cache Path Resolution
+
+- **Issue**:
+  - Clicking "Sync MSRP" on Vercel triggered an unhandled exception: `Sync failed: [Errno 30] Read-only file system: '/var/task/.tmp'`.
+  - In serverless runtimes (AWS Lambda / `@vercel/python`), the project repository directory is mounted at `/var/task` as strictly read-only. Calling `os.makedirs(os.path.join(base_dir, ".tmp"), exist_ok=True)` aborted execution immediately.
+- **Fix**:
+  - Dynamically catch `OSError` on `.tmp` creation and fall back to the system temporary directory (`tempfile.gettempdir()`, which maps to the writable `/tmp` scratch disk in serverless runtimes).
+  - Wrap all file write and cache persistence calls in defensive `try...except` blocks with non-blocking error logging so cache writes never fail user requests.
+  - In `db_service.py`, also check the system temp directory as a fallback cache location.
+
+---
+
+## 10. Dual PDF Ingestion Engine (Web Orders vs. Official Billing Invoices)
+
+- **Issue**:
+  - Hitfar supplies two distinct PDF document formats:
+    1. **Web Order Confirmations** (e.g. `order pdf.pdf`): Contains `ITEMS ORDERED` header and explicit inline anchors (`Hitfar SKU: <code> | MPN: <mpn>`).
+    2. **Official Billing Invoices / Packing Slips** (e.g. `New order.pdf`): Tabular layout with column headers `Item Number`, `Customer No.`, `Description`, `Qty Shpd`, `Unit Price`, `Total`.
+  - The previous parser solely checked for `Hitfar SKU:` text anchors, extracting $0$ line items from official invoices.
+  - Official invoices also introduce non-product fee line items (such as `EHFPortBatt` for Environmental Handling Fees) and new manufacturer brands (such as `Mophie`).
+- **Fix**:
+  - Built an automatic format classifier in `parse_pdf_orders()` that inspects Page 1 for `Item Number` and `Qty Shpd` / `Unit Price`.
+  - Formulated column coordinate slicing for invoice format: `Item Number` ($x < 100$), `Description` ($180 \le x < 430$), `Qty Shpd` ($430 \le x < 485$), and `Unit Price` ($485 \le x < 545$).
+  - Added filter logic to drop statutory fee lines starting with `EHF` or containing `FEE`.
+  - Expanded `detect_manufacturer()` to identify `Mophie`, `Belkin`, `OtterBox`, `InvisibleShield`, `Case-Mate`, and `PopSockets`.
+  - Extracted document-level metadata (`Customer PO`, `Date`, `Ship To` store code) across both formats.
+
+---
+
+## 11. Cost Ingestion & Empty/Corrupted SKU Defense
+
+- **Issue**:
+  - Invoices uploaded prior to format adaptation failed to parse the `Unit Price` column, inserting line items into Supabase with `cost = None` (rendering as `-` in the catalog UI).
+  - Malformed invoice lines or anchor extraction failures previously produced empty strings (`hitfar_sku = ""`), which formatted as `Hitfar:` and was persisted to the database.
+  - Statutory environmental levies (such as `Hitfar:EHFPortBatt`) were treated as inventory items.
+  - Furthermore, `insert_catalog_items()` was sending `cost: it.get("cost")` without checking `existing_row.get("cost")`, risking overwriting valid costs with `None`.
+- **Fix**:
+  - **SKU Validation Guard**: In `db_service.py`, reject any item whose SKU is empty, whitespace, `-`, `None`, or equal to `Hitfar:`.
+  - **Statutory Levy Filter**: Automatically reject items starting with `EHF` or containing `FEE`.
+  - **Non-Destructive Cost Preservation**: Pre-query existing `cost` in `insert_catalog_items()` and use `cost = it.get("cost") if it.get("cost") is not None else existing_row.get("cost")`. In SQLite, enforce `cost = COALESCE(excluded.cost, hitfar_catalog.cost)`.
+  - **Database Cleanup & Reconciliation**: Purged invalid rows (`Hitfar:` and `Hitfar:EHFPortBatt`) from Supabase, updated the 6 line items from `New order.pdf` with their verified wholesale costs, and reconciled all 60 remaining items missing cost using `Missing Cost data.xlsx`, achieving 100% cost coverage (0 items missing cost).
+
+---
+
+## 12. Hitfar E-Commerce Migration & Firecrawl WAF Bypass
+
+- **Issue**:
+  - Hitfar.com underwent a platform migration to Sana Commerce (`https://hitfar.com/en-ca/search?q={sku}`) protected by Cloudflare WAF.
+  - Previous scraping relied on old URL paths (`/product/?search=...`) or headless Playwright browsers.
+  - Direct server-side HTTP requests returned `403 Forbidden` / `RemoteDisconnected` due to Cloudflare JA3/JA4 TLS fingerprinting, and serverless environments (e.g. Vercel) lacked headless Chromium binaries.
+- **Fix**:
+  - Integrated Firecrawl API into `process_hitfar_order.py` (`fetch_hitfar_msrp_firecrawl`).
+  - Firecrawl operates with managed stealth browser sessions and residential IP proxies, navigating directly to Hitfar's live search endpoint and extracting price selectors (`.product-price`, regular price span).
+  - Configured `FIRECRAWL_API_KEY` in environment variables and updated seed cache to 277 items.
+  - Catalog MSRP coverage now stands at 88.7% (276 items priced, with all 35 remaining items confirmed as unindexed/unreleased models on Hitfar).
+
+
 

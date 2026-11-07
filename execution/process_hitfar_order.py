@@ -1,5 +1,9 @@
 import os
 import sys
+from typing import Optional, List, Dict, Any
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+load_dotenv()
 sys.path.append(os.path.abspath('.'))
 import re
 import time
@@ -9,109 +13,288 @@ import openpyxl
 from openpyxl.styles import Font
 from playwright.sync_api import sync_playwright
 
+def detect_manufacturer(name):
+    n_upper = name.upper()
+    if "HYPERGEAR" in n_upper:
+        return "HyperGear"
+    elif "MOPHIE" in n_upper:
+        return "Mophie"
+    elif "HOUSE OF MARLEY" in n_upper or "MARLEY" in n_upper:
+        return "House of Marley"
+    elif "ZAGG" in n_upper:
+        return "ZAGG"
+    elif "GEAR4" in n_upper or "GEAR 4" in n_upper:
+        return "Gear4"
+    elif "SPECTRUM" in n_upper:
+        return "SPECTRUM"
+    elif "BLU ELEMENT" in n_upper:
+        return "Blu Element"
+    elif "BELKIN" in n_upper:
+        return "Belkin"
+    elif "OTTERBOX" in n_upper or "OTTER BOX" in n_upper:
+        return "OtterBox"
+    elif "INVISIBLESHIELD" in n_upper:
+        return "InvisibleShield"
+    elif "CASE-MATE" in n_upper or "CASE MATE" in n_upper:
+        return "Case-Mate"
+    elif "POPSOCKETS" in n_upper or "POP SOCKET" in n_upper:
+        return "PopSockets"
+    return "Other"
+
 def parse_pdf_orders(pdf_path):
+    """
+    Dual-format parser supporting:
+    1. Hitfar Web Order Confirmation (e.g. 'order pdf.pdf')
+    2. Hitfar Official Invoice / Packing Slip (e.g. 'New order.pdf')
+    """
     all_products = []
     
     with pdfplumber.open(pdf_path) as pdf:
-        for page_idx, page in enumerate(pdf.pages, 1):
-            words = page.extract_words()
-            
-            sku_anchors = []
-            for i, w in enumerate(words):
-                w_txt = w['text'].lower()
-                if 'hitfar' in w_txt and i + 1 < len(words) and 'sku' in words[i+1]['text'].lower():
-                    sku_anchors.append(w)
-                elif 'hitfar' in w_txt and 'sku' in w_txt:
-                    sku_anchors.append(w)
+        first_page_text = pdf.pages[0].extract_text() or ""
+        is_invoice_format = "Item Number" in first_page_text and ("Qty Shpd" in first_page_text or "Unit Price" in first_page_text)
+        
+        # Extract invoice metadata if present
+        doc_po = ""
+        doc_date = ""
+        doc_location = ""
+        
+        # Check for PO
+        lines = [l.strip() for l in first_page_text.split('\n') if l.strip()]
+        for idx, l in enumerate(lines):
+            if "Customer PO" in l and idx + 1 < len(lines):
+                val_line = lines[idx + 1]
+                m = re.search(r'^[A-Za-z0-9_\-]+\s+(.+?)(?=\s+[A-Z][a-z]+\s+[A-Z][a-z]+\s+(?:PUROLATOR|UPS|FEDEX|Ground|Air)|$)', val_line)
+                if m:
+                    doc_po = m.group(1).strip()
+                break
+                
+        if not doc_po:
+            po_m2 = re.search(r'PO Number\s+([A-Za-z0-9_\-]+)', first_page_text, re.I)
+            if po_m2:
+                doc_po = po_m2.group(1).strip()
+            else:
+                inv_m = re.search(r'Document Number\s*(?:Invoice)?\s*(\d+)', first_page_text, re.I)
+                if inv_m:
+                    doc_po = f"INV-{inv_m.group(1).strip()}"
                     
-            sku_anchors = sorted(sku_anchors, key=lambda x: x['top'])
-            
-            for a_idx, anchor in enumerate(sku_anchors):
-                if a_idx == 0:
-                    header_words = [w for w in words if w['text'] in ['Product', 'Price', 'Quantity'] and w['top'] < anchor['top']]
-                    min_y = max(w['bottom'] for w in header_words) if header_words else 0
+        # Check for Date
+        date_m = re.search(r'Date\s+(\d{1,2}/\d{1,2}/\d{4})', first_page_text)
+        if date_m:
+            raw_d = date_m.group(1)
+            parts = raw_d.split('/')
+            if len(parts) == 3:
+                doc_date = f"{parts[2]}-{int(parts[0]):02d}-{int(parts[1]):02d}"
+        else:
+            date_m2 = re.search(r'Order Date\s+(\d{1,2}/\d{1,2}/\d{4})', first_page_text)
+            if date_m2:
+                raw_d = date_m2.group(1)
+                parts = raw_d.split('/')
+                if len(parts) == 3:
+                    doc_date = f"{parts[2]}-{int(parts[0]):02d}-{int(parts[1]):02d}"
+                    
+        # Check for Location / Store ID
+        loc_m = re.search(r'Ship To:\s*([A-Za-z0-9_\-]+)', first_page_text, re.I)
+        if loc_m:
+            doc_location = loc_m.group(1).strip()
+        else:
+            loc_m2 = re.search(r'Shipping Address\s+([A-Za-z0-9_\-]+)', first_page_text, re.I)
+            if loc_m2:
+                doc_location = loc_m2.group(1).strip()
+
+        if is_invoice_format:
+            # Format 2: Hitfar Official Invoice
+            for page_idx, page in enumerate(pdf.pages, 1):
+                words = page.extract_words()
+                
+                # Dynamic header detection: Page 1 has large address block (top ~ 300); Page 2+ starts near top (~ 40-100)
+                if page_idx == 1:
+                    header_words = [w for w in words if w['text'] in ['Item', 'Number', 'Description', 'Qty', 'Unit'] and 250 <= w['top'] <= 350]
+                    table_top = max(w['bottom'] for w in header_words) if header_words else 310
                 else:
-                    min_y = sku_anchors[a_idx - 1]['bottom'] + 5
+                    header_words = [w for w in words if w['text'] in ['Item', 'Number', 'Description', 'Qty', 'Unit'] and w['top'] < 200]
+                    table_top = max(w['bottom'] for w in header_words) if header_words else 40
+                
+                # Footer detection (Discrepancies, Subtotal, Freight, GST, Total, or Page footer)
+                footer_words = [w for w in words if any(k in w['text'] for k in ['Discrepancies', 'Sub', 'Freight', 'GST', 'Total', 'Page ']) and w['top'] > table_top + 30]
+                table_bottom = min(w['top'] for w in footer_words) if footer_words else page.height - 40
+                
+                table_words = [w for w in words if table_top <= w['top'] <= table_bottom]
+                reserved_words = {'page', 'item', 'number', 'description', 'qty', 'unit', 'price', 'total', 'customer', 'shpd'}
+                item_number_words = [
+                    w for w in table_words 
+                    if w['x0'] < 100 
+                    and len(w['text']) >= 3
+                    and w['text'].lower() not in reserved_words
+                    and re.match(r'^\d{2}-\d{5}$|^[A-Za-z0-9_\-]+$', w['text'])
+                ]
+                item_number_words = sorted(item_number_words, key=lambda w: w['top'])
+                
+                for idx, item_w in enumerate(item_number_words):
+                    sku_text = item_w['text'].strip()
                     
-                if a_idx + 1 < len(sku_anchors):
-                    max_y = sku_anchors[a_idx + 1]['top'] - 15
-                else:
-                    subtotal_words = [w for w in words if 'Subtotal' in w['text'] or 'Total $' in w['text'] or 'Notes' in w['text'] or 'Page' in w['text']]
-                    valid_sub = [w['top'] for w in subtotal_words if w['top'] > anchor['bottom']]
-                    max_y = min(valid_sub) if valid_sub else page.height
+                    # Exclude fees / non-product items (e.g. EHFPortBatt, freight)
+                    if sku_text.upper().startswith("EHF") or "FEE" in sku_text.upper():
+                        continue
+                        
+                    top_y = item_w['top'] - 4
+                    if idx + 1 < len(item_number_words):
+                        bottom_y = item_number_words[idx + 1]['top'] - 2
+                    else:
+                        bottom_y = table_bottom
+                        
+                    row_words = [w for w in table_words if top_y <= w['top'] < bottom_y]
                     
-                item_words = [w for w in words if min_y <= w['top'] <= max(max_y, anchor['bottom'] + 15)]
+                    desc_words = [w for w in row_words if 180 <= w['x0'] < 430]
+                    desc_words = sorted(desc_words, key=lambda w: (round(w['top'] / 5) * 5, w['x0']))
+                    desc = " ".join(w['text'] for w in desc_words).strip()
+                    
+                    qty_words = [w for w in row_words if 430 <= w['x0'] < 485]
+                    qty_m = re.search(r'(\d+)', " ".join(w['text'] for w in qty_words))
+                    shipped_qty = int(qty_m.group(1)) if qty_m else 1
+                    
+                    price_words = [w for w in row_words if 485 <= w['x0'] < 545]
+                    price_m = re.search(r'\$?(\d+\.\d{2})', " ".join(w['text'] for w in price_words))
+                    cost = float(price_m.group(1)) if price_m else None
+                    
+                    all_products.append({
+                        "page": page_idx,
+                        "name": desc,
+                        "hitfar_sku": sku_text,
+                        "mpn": "",
+                        "ordered_qty": shipped_qty,
+                        "cost": cost,
+                        "shipped_qty": shipped_qty,
+                        "backorder_qty": 0,
+                        "manufacturer": detect_manufacturer(desc),
+                        "last_order_po": doc_po,
+                        "last_order_date": doc_date,
+                        "location": doc_location
+                    })
+        else:
+            # Format 1: Hitfar Web Order Confirmation
+            for page_idx, page in enumerate(pdf.pages, 1):
+                words = page.extract_words()
                 
-                name_words = [w for w in item_words if w['x1'] <= 305 and w['bottom'] <= anchor['top'] + 2]
-                name = " ".join([w['text'] for w in sorted(name_words, key=lambda x: (x['top'], x['x0']))]).strip()
+                sku_anchors = []
+                for i, w in enumerate(words):
+                    w_txt = w['text'].lower()
+                    if 'hitfar' in w_txt and i + 1 < len(words) and 'sku' in words[i+1]['text'].lower():
+                        sku_anchors.append(w)
+                    elif 'hitfar' in w_txt and 'sku' in w_txt:
+                        sku_anchors.append(w)
+                        
+                sku_anchors = sorted(sku_anchors, key=lambda x: x['top'])
                 
-                sku_line_words = [w for w in item_words if w['x1'] <= 305 and abs(w['top'] - anchor['top']) < 8]
-                sku_line_text = " ".join([w['text'] for w in sorted(sku_line_words, key=lambda x: (x['top'], x['x0']))])
-                
-                sku_m = re.search(r'Hitfar\s*SKU:\s*([^\s|]+)', sku_line_text, re.I)
-                hitfar_sku = sku_m.group(1) if sku_m else ""
-                if not hitfar_sku:
-                    sku_m = re.search(r'SKU:\s*([0-9A-Za-z\-_]+)', sku_line_text, re.I)
+                for a_idx, anchor in enumerate(sku_anchors):
+                    if a_idx == 0:
+                        header_words = [w for w in words if w['text'] in ['Product', 'Price', 'Quantity'] and w['top'] < anchor['top']]
+                        min_y = max(w['bottom'] for w in header_words) if header_words else 0
+                    else:
+                        min_y = sku_anchors[a_idx - 1]['bottom'] + 5
+                        
+                    if a_idx + 1 < len(sku_anchors):
+                        max_y = sku_anchors[a_idx + 1]['top'] - 15
+                    else:
+                        subtotal_words = [w for w in words if 'Subtotal' in w['text'] or 'Total $' in w['text'] or 'Notes' in w['text'] or 'Page' in w['text']]
+                        valid_sub = [w['top'] for w in subtotal_words if w['top'] > anchor['bottom']]
+                        max_y = min(valid_sub) if valid_sub else page.height
+                        
+                    item_words = [w for w in words if min_y <= w['top'] <= max(max_y, anchor['bottom'] + 15)]
+                    
+                    name_words = [w for w in item_words if w['x1'] <= 305 and w['bottom'] <= anchor['top'] + 2]
+                    name = " ".join([w['text'] for w in sorted(name_words, key=lambda x: (x['top'], x['x0']))]).strip()
+                    
+                    sku_line_words = [w for w in item_words if w['x1'] <= 305 and abs(w['top'] - anchor['top']) < 8]
+                    sku_line_text = " ".join([w['text'] for w in sorted(sku_line_words, key=lambda x: (x['top'], x['x0']))])
+                    
+                    sku_m = re.search(r'Hitfar\s*SKU:\s*([^\s|]+)', sku_line_text, re.I)
                     hitfar_sku = sku_m.group(1) if sku_m else ""
-                
-                mpn_m = re.search(r'MPN:\s*([^\s]+)', sku_line_text, re.I)
-                mpn = mpn_m.group(1) if mpn_m else ""
-                
-                qty_words = [w for w in item_words if 305 < w['x0'] and w['x1'] <= 355]
-                qty_text = " ".join([w['text'] for w in sorted(qty_words, key=lambda x: (x['top'], x['x0']))])
-                qty_m = re.search(r'(\d+)\s*each', qty_text)
-                qty = int(qty_m.group(1)) if qty_m else None
-                
-                price_words = [w for w in item_words if 355 < w['x0'] and w['x1'] <= 405]
-                price_text = " ".join([w['text'] for w in sorted(price_words, key=lambda x: (x['top'], x['x0']))])
-                price_m = re.search(r'\$?(\d+\.\d{2})', price_text)
-                cost = float(price_m.group(1)) if price_m else None
-                
-                shipped_words = [w for w in item_words if 460 < w['x0'] and w['x1'] <= 515]
-                shipped_text = " ".join([w['text'] for w in sorted(shipped_words, key=lambda x: (x['top'], x['x0']))])
-                shipped_m = re.search(r'(\d+)', shipped_text)
-                shipped_qty = int(shipped_m.group(1)) if shipped_m else 0
-                
-                backorder_words = [w for w in item_words if 515 < w['x0']]
-                backorder_text = " ".join([w['text'] for w in sorted(backorder_words, key=lambda x: (x['top'], x['x0']))])
-                backorder_m = re.search(r'(\d+)', backorder_text)
-                backorder_qty = int(backorder_m.group(1)) if backorder_m else 0
-                
-                # Determine brand / manufacturer
-                mfr = "Other"
-                n_upper = name.upper()
-                if "HYPERGEAR" in n_upper:
-                    mfr = "HyperGear"
-                elif "HOUSE OF MARLEY" in n_upper or "MARLEY" in n_upper:
-                    mfr = "House of Marley"
-                elif "ZAGG" in n_upper:
-                    mfr = "ZAGG"
-                elif "GEAR4" in n_upper or "GEAR 4" in n_upper:
-                    mfr = "Gear4"
-                elif "SPECTRUM" in n_upper:
-                    mfr = "SPECTRUM"
-                elif "BLU ELEMENT" in n_upper:
-                    mfr = "Blu Element"
-                
-                all_products.append({
-                    "page": page_idx,
-                    "name": name,
-                    "hitfar_sku": hitfar_sku,
-                    "mpn": mpn,
-                    "ordered_qty": qty,
-                    "cost": cost,
-                    "shipped_qty": shipped_qty,
-                    "backorder_qty": backorder_qty,
-                    "manufacturer": mfr
-                })
-                
+                    if not hitfar_sku:
+                        sku_m = re.search(r'SKU:\s*([0-9A-Za-z\-_]+)', sku_line_text, re.I)
+                        hitfar_sku = sku_m.group(1) if sku_m else ""
+                    
+                    mpn_m = re.search(r'MPN:\s*([^\s]+)', sku_line_text, re.I)
+                    mpn = mpn_m.group(1) if mpn_m else ""
+                    
+                    qty_words = [w for w in item_words if 305 < w['x0'] and w['x1'] <= 355]
+                    qty_text = " ".join([w['text'] for w in sorted(qty_words, key=lambda x: (x['top'], x['x0']))])
+                    qty_m = re.search(r'(\d+)\s*each', qty_text)
+                    qty = int(qty_m.group(1)) if qty_m else None
+                    
+                    price_words = [w for w in item_words if 355 < w['x0'] and w['x1'] <= 405]
+                    price_text = " ".join([w['text'] for w in sorted(price_words, key=lambda x: (x['top'], x['x0']))])
+                    price_m = re.search(r'\$?(\d+\.\d{2})', price_text)
+                    cost = float(price_m.group(1)) if price_m else None
+                    
+                    shipped_words = [w for w in item_words if 460 < w['x0'] and w['x1'] <= 515]
+                    shipped_text = " ".join([w['text'] for w in sorted(shipped_words, key=lambda x: (x['top'], x['x0']))])
+                    shipped_m = re.search(r'(\d+)', shipped_text)
+                    shipped_qty = int(shipped_m.group(1)) if shipped_m else 0
+                    
+                    backorder_words = [w for w in item_words if 515 < w['x0']]
+                    backorder_text = " ".join([w['text'] for w in sorted(backorder_words, key=lambda x: (x['top'], x['x0']))])
+                    backorder_m = re.search(r'(\d+)', backorder_text)
+                    backorder_qty = int(backorder_m.group(1)) if backorder_m else 0
+                    
+                    all_products.append({
+                        "page": page_idx,
+                        "name": name,
+                        "hitfar_sku": hitfar_sku,
+                        "mpn": mpn,
+                        "ordered_qty": qty,
+                        "cost": cost,
+                        "shipped_qty": shipped_qty,
+                        "backorder_qty": backorder_qty,
+                        "manufacturer": detect_manufacturer(name),
+                        "last_order_po": doc_po,
+                        "last_order_date": doc_date,
+                        "location": doc_location
+                    })
+                    
     return all_products
+
+def fetch_hitfar_msrp_firecrawl(sku: str) -> Optional[float]:
+    """
+    Serverless-friendly scraper that uses Firecrawl API to bypass Hitfar's
+    Cloudflare, Sana Commerce redirect, and anti-bot challenges.
+    """
+    api_key = os.environ.get("FIRECRAWL_API_KEY")
+    if not api_key:
+        return None
+        
+    try:
+        import requests
+        url = f"https://hitfar.com/en-ca/search?q={sku}"
+        r = requests.post(
+            "https://api.firecrawl.dev/v1/scrape",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"url": url, "formats": ["markdown"], "waitFor": 1500},
+            timeout=30
+        )
+        if r.status_code == 200:
+            md = r.json().get("data", {}).get("markdown", "")
+            # Look for MSRP near the SKU or anywhere on the product page
+            m = re.search(rf"{sku}[\s\S]{{1,250}}?MSRP[:\s]*\$?(\d+\.\d{{2}})", md, re.I)
+            if not m:
+                m = re.search(rf"MSRP[:\s]*\$?(\d+\.\d{{2}})[\s\S]{{1,250}}?{sku}", md, re.I)
+            if not m:
+                m = re.search(r"MSRP[:\s]*\$?(\d+\.\d{2})", md, re.I)
+            if m:
+                val = float(m.group(1))
+                print(f"  [Firecrawl Scraped] {sku} -> MSRP: ${val}")
+                return val
+    except Exception as e:
+        print(f"[FIRECRAWL] Error scraping {sku}: {e}")
+    return None
 
 def fetch_hitfar_msrp_http(sku, session=None):
     """
-    Lightweight, serverless-friendly HTTP scraper that solves Hitfar's
-    SlowAES anti-bot challenge without needing a headless browser.
+    Lightweight HTTP scraper with SlowAES challenge solver and Firecrawl API fallback.
     """
+    # Try Firecrawl API first if key configured (bypasses Cloudflare WAF reliably)
+    if os.environ.get("FIRECRAWL_API_KEY"):
+        return fetch_hitfar_msrp_firecrawl(sku)
+
     import requests
     import binascii
     from bs4 import BeautifulSoup
@@ -180,10 +363,18 @@ def scrape_hitfar_msrp_batch(skus_to_scrape, max_concurrency=4):
         except Exception as e:
             print(f"Note loading data cache: {e}")
 
-    tmp_dir = os.path.join(base_dir, ".tmp")
-    os.makedirs(tmp_dir, exist_ok=True)
-    cache_path = os.path.join(tmp_dir, "msrp_cache.json")
-    if os.path.exists(cache_path):
+    # Determine writable cache directory (prefer local .tmp for local dev, fallback to system temp for serverless)
+    cache_path = None
+    try:
+        tmp_dir = os.path.join(base_dir, ".tmp")
+        os.makedirs(tmp_dir, exist_ok=True)
+        cache_path = os.path.join(tmp_dir, "msrp_cache.json")
+    except OSError:
+        import tempfile
+        tmp_dir = tempfile.gettempdir()
+        cache_path = os.path.join(tmp_dir, "hitfar_msrp_cache.json")
+
+    if cache_path and os.path.exists(cache_path):
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
                 sku_price_map.update(json.load(f))
@@ -209,17 +400,18 @@ def scrape_hitfar_msrp_batch(skus_to_scrape, max_concurrency=4):
         else:
             still_missing.append(sku)
 
-    # Save progress to cache
-    try:
-        with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(sku_price_map, f, indent=2)
-    except Exception:
-        pass
+    # Save progress to cache safely
+    if cache_path:
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(sku_price_map, f, indent=2)
+        except Exception as e:
+            print(f"Note saving cache: {e}")
 
-    if not still_missing:
+    if not still_missing or os.environ.get("FIRECRAWL_API_KEY"):
         return sku_price_map
 
-    # Phase 2: Headless Playwright fallback if available
+    # Phase 2: Headless Playwright fallback if available (local fallback when no Firecrawl key)
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
@@ -284,11 +476,12 @@ def scrape_hitfar_msrp_batch(skus_to_scrape, max_concurrency=4):
                     sku_price_map[sku] = msrp_val
                     
                 # Periodically save cache safely
-                try:
-                    with open(cache_path, "w", encoding="utf-8") as f:
-                        json.dump(sku_price_map, f, indent=2)
-                except Exception as cache_save_err:
-                    print(f"Cache write skipped: {cache_save_err}")
+                if cache_path:
+                    try:
+                        with open(cache_path, "w", encoding="utf-8") as f:
+                            json.dump(sku_price_map, f, indent=2)
+                    except Exception as cache_save_err:
+                        print(f"Cache write skipped: {cache_save_err}")
                     
             browser.close()
     except Exception as playwright_err:

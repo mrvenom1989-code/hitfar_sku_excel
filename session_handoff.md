@@ -115,9 +115,50 @@ App runs locally at `http://localhost:5000`.
 
 ---
 
-## 8. Pipeline Roadmap: Location-Based Approach
+## 9. Recent Hardening: Serverless Read-Only Fix & Dual Invoice Parsing (November 7, 2026)
 
-- **Current Schema Support**:
+- **Serverless Read-Only Filesystem Resolution (`[Errno 30]`)**:
+  - Fixed `Sync failed: [Errno 30] Read-only file system: '/var/task/.tmp'` during `/api/sync-msrps` on Vercel.
+  - Implemented dynamic fallback to system temporary directory (`tempfile.gettempdir()`) when `.tmp` creation fails on read-only serverless disk mounts.
+  - Wrapped all cache write operations in defensive `try...except` blocks to eliminate blocking errors.
+- **Dual PDF Format Ingestion (`New order.pdf` vs. `order pdf.pdf`)**:
+  - Supported official Hitfar billing invoices / packing slips with tabular layout (`Item Number`, `Description`, `Qty Shpd`, `Unit Price`, `Total`).
+  - Added filter logic to drop statutory fee lines (e.g. `EHFPortBatt`).
+  - Enhanced manufacturer identification for `Mophie`, `Belkin`, `OtterBox`, `InvisibleShield`, etc.
+  - Automated extraction of `Customer PO`, `Date`, and `Ship To` store identifiers.
+- **MSRP Seed Cache Expansion (`data/msrp_cache.json`)**:
+  - Populated retail MSRPs for newly introduced Mophie and HyperGear power bank line items (`15-16421`, `15-16422`, `15-15641`, `15-15456`, `15-15458`, `15-08731`), bringing catalog seed coverage to 251 items.
+
+- **Cost Ingestion & Corrupted SKU Defense**:
+  - Guarded against malformed empty SKUs (`Hitfar:`), rejecting records without a valid SKU identifier.
+  - Automatically filters statutory levies (e.g. `Hitfar:EHFPortBatt`).
+  - Added non-destructive cost preservation to ensure existing costs are never nullified on invoice sync.
+  - Directly cleaned up the live Supabase database: deleted invalid `Hitfar:` and `Hitfar:EHFPortBatt` records, and synchronized the 6 products from `New order.pdf` with their verified wholesale costs.
+  - **Missing Cost Ingestion (`Missing Cost data.xlsx`)**: Populated verified wholesale costs across all 60 items in Supabase and SQLite that were previously missing cost, bringing total catalog coverage to **100% (311/311 items with valid costs)**.
+
+
+---
+
+## 11. Firecrawl Anti-Bot WAF Bypass Integration (November 7, 2026)
+
+- **Root Cause of Sync MSRP Failures**:
+  - Hitfar.com migrated to Sana Commerce (`https://hitfar.com/en-ca/search?q={sku}`) protected by Cloudflare WAF.
+  - Standard Python `requests` and serverless environments were blocked with `403 Forbidden` / `RemoteDisconnected` due to TLS/JA3 fingerprinting.
+- **Firecrawl Stealth Proxy Integration**:
+  - Integrated Firecrawl API (`FIRECRAWL_API_KEY`) into `config.py` and `execution/process_hitfar_order.py` (`fetch_hitfar_msrp_firecrawl`).
+  - Firecrawl dispatches stealth headless browser sessions with residential proxy routing to reliably bypass Cloudflare and parse the live HTML DOM for the `.product-price` / regular price element.
+- **Bulk Sync Execution Results**:
+  - Executed catalog-wide synchronization against all items missing MSRP.
+  - Successfully retrieved and populated 26 unlisted MSRPs directly into Supabase and expanded `data/msrp_cache.json` to **277 items**.
+  - Catalog Status:
+    * Total Catalog Items: **311**
+    * Items with Valid Wholesale Cost: **311 (100% complete)**
+    * Items with Valid MSRP: **276 (88.7% complete)**
+    * Unresolved MSRPs: **35** (all confirmed as non-indexed future/placeholder SKUs on Hitfar such as `iPhone 17`, `iPhone 18`, `Galaxy S26`, WHOOSH refills).
+
+---
+
+## 12. Pipeline Roadmap: Location-Based Approach
   - `public.hitfar_catalog` already includes:
     * `location_scope` (TEXT, default `'global'`)
     * `location` (TEXT, default `''`)

@@ -105,15 +105,24 @@ def insert_catalog_items(items: List[Dict[str, Any]]) -> int:
                 cache_map.update(json.load(f))
         except Exception:
             pass
+    else:
+        try:
+            import tempfile
+            sys_cache_path = os.path.join(tempfile.gettempdir(), "hitfar_msrp_cache.json")
+            if os.path.exists(sys_cache_path):
+                with open(sys_cache_path, "r", encoding="utf-8") as f:
+                    cache_map.update(json.load(f))
+        except Exception:
+            pass
 
-    # Fetch existing metadata for these items so we NEVER overwrite created_date, created_at, or price
+    # Fetch existing metadata for these items so we NEVER overwrite created_date, created_at, or price/cost
     existing_meta = {}
     if is_supabase_available():
         try:
             skus = [it.get("supplier_sku") or f"Hitfar:{it.get('hitfar_sku', '')}" for it in items]
             for i in range(0, len(skus), 500):
                 sub_skus = skus[i:i+500]
-                res = supabase.table("hitfar_catalog").select("id, supplier_sku, price, created_date, created_at").in_("supplier_sku", sub_skus).execute()
+                res = supabase.table("hitfar_catalog").select("id, supplier_sku, price, cost, created_date, created_at").in_("supplier_sku", sub_skus).execute()
                 if res.data:
                     for r in res.data:
                         if r.get("supplier_sku"):
@@ -125,14 +134,15 @@ def insert_catalog_items(items: List[Dict[str, Any]]) -> int:
         try:
             conn = sqlite3.connect(LOCAL_DB_PATH)
             cur = conn.cursor()
-            cur.execute("SELECT supplier_sku, price, created_date, created_at, id FROM hitfar_catalog")
+            cur.execute("SELECT supplier_sku, price, created_date, created_at, id, cost FROM hitfar_catalog")
             for r in cur.fetchall():
                 existing_meta[r[0]] = {
                     "supplier_sku": r[0],
                     "price": r[1],
                     "created_date": r[2],
                     "created_at": r[3],
-                    "id": r[4]
+                    "id": r[4],
+                    "cost": r[5]
                 }
             conn.close()
         except Exception:
@@ -142,8 +152,18 @@ def insert_catalog_items(items: List[Dict[str, Any]]) -> int:
     formatted_items = []
     import uuid
     for it in items:
-        supplier_sku = it.get("supplier_sku") or f"Hitfar:{it.get('hitfar_sku', '')}"
-        hitfar_sku = it.get("hitfar_sku") or supplier_sku.replace("Hitfar:", "")
+        supplier_sku = (it.get("supplier_sku") or f"Hitfar:{it.get('hitfar_sku', '')}").strip()
+        hitfar_sku = (it.get("hitfar_sku") or supplier_sku.replace("Hitfar:", "")).strip()
+        
+        # Validation: Reject empty or invalid SKUs (e.g. 'Hitfar:', '-', empty)
+        if not hitfar_sku or hitfar_sku in ["", "-", "None"] or supplier_sku in ["Hitfar:", "Hitfar"]:
+            print(f"[DB SERVICE WARNING] Skipping record with invalid/empty SKU: {it.get('name')}")
+            continue
+
+        # Reject statutory fees / non-product line items (e.g. EHFPortBatt)
+        if hitfar_sku.upper().startswith("EHF") or "FEE" in (it.get("name") or "").upper():
+            print(f"[DB SERVICE NOTE] Skipping non-product statutory fee item: {hitfar_sku}")
+            continue
         
         existing_row = existing_meta.get(supplier_sku)
         if existing_row:
@@ -151,11 +171,14 @@ def insert_catalog_items(items: List[Dict[str, Any]]) -> int:
             created_date = existing_row.get("created_date") or today_str
             created_at = existing_row.get("created_at") or now_iso
             price = it.get("price") if it.get("price") is not None else existing_row.get("price")
+            # Preserve existing cost if incoming is None, or update if incoming is valid
+            cost = it.get("cost") if it.get("cost") is not None else existing_row.get("cost")
         else:
             item_id = str(it.get("id") or uuid.uuid4())
             created_date = it.get("created_date") or today_str
             created_at = it.get("created_at") or now_iso
             price = it.get("price")
+            cost = it.get("cost")
             
         if price is None:
             # Fall back to cached MSRP if known
@@ -173,7 +196,7 @@ def insert_catalog_items(items: List[Dict[str, Any]]) -> int:
             "name": it.get("name", ""),
             "short_name": it.get("short_name", "-"),
             "price": price,
-            "cost": it.get("cost"),
+            "cost": cost,
             "active": it.get("active", 1),
             "allow_cost_override": it.get("allow_cost_override", 1),
             "location_scope": it.get("location_scope", "global"),
@@ -214,7 +237,7 @@ def insert_catalog_items(items: List[Dict[str, Any]]) -> int:
             )
             ON CONFLICT(supplier_sku) DO UPDATE SET
                 price = COALESCE(excluded.price, hitfar_catalog.price),
-                cost = excluded.cost,
+                cost = COALESCE(excluded.cost, hitfar_catalog.cost),
                 updated_at = excluded.updated_at,
                 last_order_po = excluded.last_order_po,
                 ordered_qty = excluded.ordered_qty,

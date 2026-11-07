@@ -37,7 +37,9 @@ load_dotenv()
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY") # Service Role Key
-SECRET_KEY = os.environ.get("FLASK_SECRET_KEY", "dev-hitfar-sku-secret-key")
+FLASK_SECRET_KEY = os.environ.get("FLASK_SECRET_KEY", "dev-hitfar-sku-secret-key")
+SECRET_KEY = FLASK_SECRET_KEY
+FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY")
 
 supabase: Client = None
 if SUPABASE_URL and SUPABASE_KEY:

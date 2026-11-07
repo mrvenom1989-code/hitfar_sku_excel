@@ -84,7 +84,15 @@ def api_upload_pdf():
     
     try:
         # Step 1: Parse PDF
-        parsed_products = parse_pdf_orders(temp_pdf_path)
+        raw_products = parse_pdf_orders(temp_pdf_path)
+        # Defensive filter: Exclude invalid/empty SKUs and statutory fee lines
+        parsed_products = [
+            p for p in raw_products 
+            if p.get('hitfar_sku') 
+            and p['hitfar_sku'].strip() not in ['', '-', 'None']
+            and not p['hitfar_sku'].upper().startswith('EHF')
+            and 'FEE' not in (p.get('name') or '').upper()
+        ]
         if not parsed_products:
             return jsonify({"success": False, "error": "No products could be extracted from PDF."}), 400
             
