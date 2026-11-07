@@ -257,34 +257,47 @@ def fetch_hitfar_msrp_firecrawl(sku: str) -> Optional[float]:
     """
     Serverless-friendly scraper that uses Firecrawl API to bypass Hitfar's
     Cloudflare, Sana Commerce redirect, and anti-bot challenges.
+    Includes rate-limit (HTTP 429) backoff retries.
     """
     api_key = os.environ.get("FIRECRAWL_API_KEY")
     if not api_key:
         return None
         
-    try:
-        import requests
-        url = f"https://hitfar.com/en-ca/search?q={sku}"
-        r = requests.post(
-            "https://api.firecrawl.dev/v1/scrape",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={"url": url, "formats": ["markdown"], "waitFor": 1500},
-            timeout=30
-        )
-        if r.status_code == 200:
-            md = r.json().get("data", {}).get("markdown", "")
-            # Look for MSRP near the SKU or anywhere on the product page
-            m = re.search(rf"{sku}[\s\S]{{1,250}}?MSRP[:\s]*\$?(\d+\.\d{{2}})", md, re.I)
-            if not m:
-                m = re.search(rf"MSRP[:\s]*\$?(\d+\.\d{{2}})[\s\S]{{1,250}}?{sku}", md, re.I)
-            if not m:
-                m = re.search(r"MSRP[:\s]*\$?(\d+\.\d{2})", md, re.I)
-            if m:
-                val = float(m.group(1))
-                print(f"  [Firecrawl Scraped] {sku} -> MSRP: ${val}")
-                return val
-    except Exception as e:
-        print(f"[FIRECRAWL] Error scraping {sku}: {e}")
+    import requests
+    url = f"https://hitfar.com/en-ca/search?q={sku}"
+    
+    for attempt in range(3):
+        try:
+            r = requests.post(
+                "https://api.firecrawl.dev/v1/scrape",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"url": url, "formats": ["markdown"], "waitFor": 2000},
+                timeout=35
+            )
+            if r.status_code == 200:
+                md = r.json().get("data", {}).get("markdown", "")
+                # Look for MSRP near the SKU or anywhere on the product page
+                m = re.search(rf"{sku}[\s\S]{{1,350}}?MSRP[:\s\\]*\$?(\d+\.\d{{2}})", md, re.I)
+                if not m:
+                    m = re.search(rf"MSRP[:\s\\]*\$?(\d+\.\d{{2}})[\s\S]{{1,350}}?{sku}", md, re.I)
+                if not m:
+                    m = re.search(r"MSRP[:\s\\]*\$?(\d+\.\d{2})", md, re.I)
+                if m:
+                    val = float(m.group(1))
+                    print(f"  [Firecrawl Scraped] {sku} -> MSRP: ${val}")
+                    return val
+                return None
+            elif r.status_code == 429:
+                wait_time = (attempt + 1) * 3
+                print(f"  [FIRECRAWL 429 Rate Limit] Backing off {wait_time}s for {sku} (attempt {attempt+1}/3)...")
+                time.sleep(wait_time)
+            else:
+                print(f"  [FIRECRAWL Error] Status {r.status_code} for {sku}: {r.text[:150]}")
+                time.sleep(1)
+        except Exception as e:
+            print(f"  [FIRECRAWL Exception] Attempt {attempt+1} for {sku}: {e}")
+            time.sleep(2)
+            
     return None
 
 def fetch_hitfar_msrp_http(sku, session=None):
@@ -399,6 +412,7 @@ def scrape_hitfar_msrp_batch(skus_to_scrape, max_concurrency=4):
             sku_price_map[sku] = msrp
         else:
             still_missing.append(sku)
+        time.sleep(1)
 
     # Save progress to cache safely
     if cache_path:

@@ -148,13 +148,14 @@ App runs locally at `http://localhost:5000`.
   - Integrated Firecrawl API (`FIRECRAWL_API_KEY`) into `config.py` and `execution/process_hitfar_order.py` (`fetch_hitfar_msrp_firecrawl`).
   - Firecrawl dispatches stealth headless browser sessions with residential proxy routing to reliably bypass Cloudflare and parse the live HTML DOM for the `.product-price` / regular price element.
 - **Bulk Sync Execution Results**:
-  - Executed catalog-wide synchronization against all items missing MSRP.
-  - Successfully retrieved and populated 26 unlisted MSRPs directly into Supabase and expanded `data/msrp_cache.json` to **277 items**.
-  - Catalog Status:
+  - Identified and fixed Firecrawl rate-limiting (HTTP 429) and Markdown table pipe escaping (`\|`).
+  - Added automatic exponential backoff retries and inter-request pacing.
+  - Successfully retrieved and populated 59 unlisted MSRPs directly into Supabase and expanded `data/msrp_cache.json` to **310 items**.
+  - Final Catalog Status:
     * Total Catalog Items: **311**
     * Items with Valid Wholesale Cost: **311 (100% complete)**
-    * Items with Valid MSRP: **276 (88.7% complete)**
-    * Unresolved MSRPs: **35** (all confirmed as non-indexed future/placeholder SKUs on Hitfar such as `iPhone 17`, `iPhone 18`, `Galaxy S26`, WHOOSH refills).
+    * Items with Valid MSRP: **309 (99.4% complete)**
+    * Unresolved MSRPs: **2** (`15-12340` and `15-11644`, verified as returning 0 search results on Hitfar.com).
 
 ---
 

@@ -148,8 +148,9 @@
 - **Fix**:
   - Integrated Firecrawl API into `process_hitfar_order.py` (`fetch_hitfar_msrp_firecrawl`).
   - Firecrawl operates with managed stealth browser sessions and residential IP proxies, navigating directly to Hitfar's live search endpoint and extracting price selectors (`.product-price`, regular price span).
-  - Configured `FIRECRAWL_API_KEY` in environment variables and updated seed cache to 277 items.
-  - Catalog MSRP coverage now stands at 88.7% (276 items priced, with all 35 remaining items confirmed as unindexed/unreleased models on Hitfar).
+  - Configured `FIRECRAWL_API_KEY` in environment variables and updated seed cache to 310 items.
+  - Hardened scraper with exponential backoff on HTTP 429 rate limits, inter-request pacing, and regex resilience against Markdown escaped pipes (`\|`).
+  - Catalog MSRP coverage now stands at **99.4% (309 of 311 items priced)**, with only 2 discontinued/unlisted SKUs (`15-12340` and `15-11644`) returning 0 results on Hitfar.
 
 
 
