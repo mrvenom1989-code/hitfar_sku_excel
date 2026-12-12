@@ -277,7 +277,7 @@ def fetch_hitfar_msrp_firecrawl(sku: str) -> Optional[float]:
     for attempt in range(3):
         try:
             r = requests.post(
-                "https://api.firecrawl.dev/v1/scrape",
+                "https://api.firecrawl.dev/v2/scrape",
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json={"url": url, "formats": ["markdown"], "waitFor": 2000},
                 timeout=35
