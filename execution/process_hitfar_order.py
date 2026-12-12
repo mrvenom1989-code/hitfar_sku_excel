@@ -106,26 +106,34 @@ def parse_pdf_orders(pdf_path):
             for page_idx, page in enumerate(pdf.pages, 1):
                 words = page.extract_words()
                 
-                # Dynamic header detection: Page 1 has large address block (top ~ 300); Page 2+ starts near top (~ 40-100)
-                if page_idx == 1:
-                    header_words = [w for w in words if w['text'] in ['Item', 'Number', 'Description', 'Qty', 'Unit'] and 250 <= w['top'] <= 350]
-                    table_top = max(w['bottom'] for w in header_words) if header_words else 310
+                # Dynamic header detection:
+                # Page 1 has "Item Number | Description | Qty | Unit Price" around y ~ 302.
+                # Page 2+ repeats the Document/Bill-To/Ship-To/PO header block down to y ~ 290
+                # before line items resume at y ~ 300 (without repeating "Item Number").
+                item_hdr_words = [w for w in words if w['text'] == 'Item' and w['x0'] < 100 and 150 <= w['top'] <= 400]
+                matched_hdr_bottoms = []
+                for iw in item_hdr_words:
+                    if any(w['text'] == 'Number' and abs(w['top'] - iw['top']) <= 5 for w in words):
+                        matched_hdr_bottoms.append(iw['bottom'])
+                if matched_hdr_bottoms:
+                    table_top = max(matched_hdr_bottoms) + 2
                 else:
-                    header_words = [w for w in words if w['text'] in ['Item', 'Number', 'Description', 'Qty', 'Unit'] and w['top'] < 200]
-                    table_top = max(w['bottom'] for w in header_words) if header_words else 40
-                
+                    # Fallback on Page 2+: start strictly below the Customer Code / PO / Terms row
+                    po_bar = [w for w in words if w['text'] in ('Terms', 'PUROLATOR', 'VISA/MC') and 250 <= w['top'] <= 310]
+                    table_top = (max(w['bottom'] for w in po_bar) + 4) if po_bar else 295
+
                 # Footer detection (Discrepancies, Subtotal, Freight, GST, Total, or Page footer)
                 footer_words = [w for w in words if any(k in w['text'] for k in ['Discrepancies', 'Sub', 'Freight', 'GST', 'Total', 'Page ']) and w['top'] > table_top + 30]
                 table_bottom = min(w['top'] for w in footer_words) if footer_words else page.height - 40
-                
+
                 table_words = [w for w in words if table_top <= w['top'] <= table_bottom]
                 reserved_words = {'page', 'item', 'number', 'description', 'qty', 'unit', 'price', 'total', 'customer', 'shpd'}
                 item_number_words = [
-                    w for w in table_words 
-                    if w['x0'] < 100 
-                    and len(w['text']) >= 3
+                    w for w in table_words
+                    if w['x0'] < 100
+                    and len(w['text']) >= 5
                     and w['text'].lower() not in reserved_words
-                    and re.match(r'^\d{2}-\d{5}$|^[A-Za-z0-9_\-]+$', w['text'])
+                    and re.match(r'^\d{2}-\d{5}$', w['text'])
                 ]
                 item_number_words = sorted(item_number_words, key=lambda w: w['top'])
                 
